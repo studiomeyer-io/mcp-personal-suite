@@ -10,6 +10,8 @@
  * https://platform.openai.com/docs/api-reference/images/create
  */
 
+import { fetchPublicHttps } from '../../../lib/public-fetch.js';
+import { MAX_IMAGE_BYTES, requireImage } from '../files.js';
 import type { ImageGenerateResult, ImageSize, ImageQuality, ImageStyle } from '../types.js';
 
 // ---- Size Mapping ----
@@ -89,15 +91,14 @@ export async function editOpenAI(
   },
 ): Promise<ImageGenerateResult> {
   // Download the source image
-  const imageResponse = await fetch(imageUrl, {
-    signal: AbortSignal.timeout(30_000),
-  });
-
-  if (!imageResponse.ok) {
-    throw new Error(`Failed to download source image: ${imageResponse.status}`);
+  let image: Buffer;
+  try {
+    image = await fetchPublicHttps(imageUrl, { maxBytes: MAX_IMAGE_BYTES });
+  } catch (err) {
+    throw new Error(`Failed to download source image: ${err instanceof Error ? err.message : String(err)}`);
   }
-
-  const imageBlob = await imageResponse.blob();
+  // Checked before the upload: whatever passes here is sent to OpenAI.
+  const imageBlob = new Blob([new Uint8Array(image)], { type: requireImage(image).mimeType });
 
   // Build multipart form
   const form = new FormData();
