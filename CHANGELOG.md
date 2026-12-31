@@ -2,6 +2,39 @@
 
 All notable changes to mcp-personal-suite are documented here.
 
+## [Unreleased]
+
+### Security
+
+- **`image_edit` fetched any URL.** The source image was requested without a
+  check on the address. Private and local addresses, plain HTTP and redirects
+  to them all worked, the response was uploaded to OpenAI and the error text
+  revealed the HTTP status. The source must now be a public HTTPS address. The
+  check covers the resolved address of the connection itself and each redirect
+  (`src/lib/public-fetch.ts`), and only content that starts like a PNG, JPEG,
+  WebP or GIF is uploaded.
+- **`image_download` only saves images and never replaces a file.** The host
+  allowlist and the file name check already held, but any content from an
+  allowed host was written, an existing file of the same name in `~/Downloads`
+  was overwritten, and a link inside the Gemini temp directory was followed.
+  The content is now identified by its first bytes, a taken name becomes
+  `name-1.png`, and links are resolved before the directory check. Files are
+  limited to 25 MB.
+- The temp directory for Gemini results is private to the user (mode 700) and
+  is refused when it belongs to someone else.
+- The address check knows more reserved ranges: IPv4 wrapped in NAT64, 6to4 or
+  translated IPv6 addresses, and 192.0.0.0/24. This also applies to
+  `SEARXNG_URL`.
+- Update `ws` to 8.23.4 in the lockfile (GHSA-rx28-c24h-x234,
+  GHSA-w7p6-25gg-jppr).
+
+Thanks to TianYu-0829 for the reports on `image_download` (#98, #99, #100).
+
+### Changed
+
+- `image_download` adds an image extension to a custom name that has none, and
+  refuses names that start with a dot.
+
 ## [0.5.7] - 2026-11-01
 
 

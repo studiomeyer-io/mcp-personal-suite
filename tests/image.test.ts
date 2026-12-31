@@ -5,9 +5,32 @@
  * auto-routing heuristic, SSRF guard, download, edit, and tool registration.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+// ---- Own home and temp directory, so no run touches the real ~/Downloads ----
+const sandbox = mkdtempSync(join(tmpdir(), 'ps-image-test-'));
+const downloads = join(sandbox, 'Downloads');
+mkdirSync(downloads);
+for (const name of ['HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, sandbox);
+afterAll(() => {
+  vi.unstubAllEnvs();
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+const WEBP = Buffer.from('RIFF\0\0\0\0WEBPVP8 ', 'latin1');
+
+function imageResponse(body: Buffer, contentType?: string): Response {
+  return new Response(new Uint8Array(body), contentType ? { headers: { 'content-type': contentType } } : {});
+}
+
+// ---- Mock the guarded download of the image_edit source ----
+const mockFetchPublic = vi.fn();
+vi.mock('../src/lib/public-fetch.js', () => ({ fetchPublicHttps: mockFetchPublic }));
 
 // ---- Mock fetch globally ----
 const mockFetch = vi.fn();
@@ -579,11 +602,7 @@ describe('image_edit', () => {
       geminiApiKey: undefined,
     };
 
-    // Mock downloading the source image
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      blob: async () => new Blob(['fake-image-data'], { type: 'image/png' }),
-    });
+    mockFetchPublic.mockResolvedValueOnce(PNG);
 
     // Mock edit response
     mockFetch.mockResolvedValueOnce({
@@ -606,6 +625,26 @@ describe('image_edit', () => {
 
     expect(parsed.provider).toBe('openai');
     expect(parsed.model).toBe('dall-e-2');
+    expect(mockFetchPublic.mock.calls[0][0]).toBe('https://example.com/source.png');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['the guard refuses the source', () => mockFetchPublic.mockRejectedValueOnce(new Error('private/internal'))],
+    ['the source is not an image', () => mockFetchPublic.mockResolvedValueOnce(Buffer.from('{"token":"x"}'))],
+  ])('uploads nothing when %s', async (_name, arrange) => {
+    mockConfig.image = { openaiApiKey: 'sk-test-edit', fluxApiKey: undefined, geminiApiKey: undefined };
+    arrange();
+
+    const mockServer = createMockServer();
+    const { registerImageTools } = await import('../src/modules/image/index.js');
+    registerImageTools(mockServer as any);
+
+    const handler = mockServer._tools.get('image_edit')!.handler;
+    const result = await handler({ imageUrl: 'https://example.com/source.png', prompt: 'x' });
+
+    expect(result.isError).toBe(true);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
 
@@ -738,11 +777,7 @@ describe('image_download — SSRF guard', () => {
   });
 
   it('should allow OpenAI CDN URLs', async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      headers: new Map([['content-type', 'image/png']]) as any,
-      arrayBuffer: async () => new ArrayBuffer(100),
-    });
+    mockFetch.mockResolvedValueOnce(imageResponse(PNG, 'image/png'));
 
     const mockServer = createMockServer();
     const { registerImageTools } = await import('../src/modules/image/index.js');
@@ -762,11 +797,7 @@ describe('image_download — SSRF guard', () => {
   });
 
   it('should allow fal.media URLs', async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      headers: new Map([['content-type', 'image/jpeg']]) as any,
-      arrayBuffer: async () => new ArrayBuffer(200),
-    });
+    mockFetch.mockResolvedValueOnce(imageResponse(JPEG, 'image/jpeg'));
 
     const mockServer = createMockServer();
     const { registerImageTools } = await import('../src/modules/image/index.js');
@@ -787,7 +818,7 @@ describe('image_download — SSRF guard', () => {
     const tempDir = join(tmpdir(), 'personal-suite-images');
     await mkdir(tempDir, { recursive: true });
     const tempFile = join(tempDir, 'gemini-test-download.png');
-    await writeFile(tempFile, Buffer.from([0x89, 0x50, 0x4E, 0x47])); // PNG magic bytes
+    await writeFile(tempFile, PNG);
 
     const mockServer = createMockServer();
     const { registerImageTools } = await import('../src/modules/image/index.js');
@@ -872,7 +903,7 @@ describe('image_download — SSRF guard', () => {
     const tempDir = join(tmpdir(), 'personal-suite-images');
     await mkdir(tempDir, { recursive: true });
     const tempFile = join(tempDir, 'gemini-benign-after-fix.png');
-    await writeFile(tempFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    await writeFile(tempFile, PNG);
 
     const mockServer = createMockServer();
     const { registerImageTools } = await import('../src/modules/image/index.js');
@@ -920,58 +951,99 @@ describe('image_download — SSRF guard', () => {
 });
 
 // ================================================================
-// inferExtension robustness (v0.5.6) — exercised via image_download
+// image_download: what ends up on disk
 // ================================================================
 
-describe('image_download — extension inference robustness', () => {
+describe('image_download, saved file', () => {
+  async function download(args: { url: string; filename?: string }) {
+    const mockServer = createMockServer();
+    const { registerImageTools } = await import('../src/modules/image/index.js');
+    registerImageTools(mockServer as any);
+    const result = await mockServer._tools.get('image_download')!.handler(args);
+    return { result, parsed: parseToolResponse(result) };
+  }
+
   beforeEach(() => {
     vi.resetModules();
     mockFetch.mockReset();
+    rmSync(downloads, { recursive: true, force: true });
+    mkdirSync(downloads);
   });
 
-  it('falls back to .png when content-type is missing (no crash)', async () => {
-    // No content-type header → inferExtension reaches the URL branch.
-    // The URL here has no usable extension, so it must default to .png
-    // rather than throw.
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      headers: new Map() as any, // .get('content-type') -> undefined
-      arrayBuffer: async () => new ArrayBuffer(10),
-    });
-
-    const mockServer = createMockServer();
-    const { registerImageTools } = await import('../src/modules/image/index.js');
-    registerImageTools(mockServer as any);
-
-    const handler = mockServer._tools.get('image_download')!.handler;
-    const result = await handler({
-      url: 'https://v3.fal.media/files/no-extension-here',
-    });
-    const parsed = parseToolResponse(result);
-
-    expect(result.isError).toBeUndefined();
-    expect(parsed.path).toMatch(/\.png$/);
+  it.each([
+    ['no content-type', PNG, undefined, /\.png$/],
+    ['a generic content-type', WEBP, 'application/octet-stream', /\.webp$/],
+    ['a wrong content-type', JPEG, 'image/png', /\.jpg$/],
+  ])('takes the extension from the content with %s', async (_name, body, contentType, expected) => {
+    mockFetch.mockResolvedValueOnce(imageResponse(body, contentType));
+    const { parsed } = await download({ url: 'https://v3.fal.media/files/no-extension-here' });
+    expect(parsed.path).toMatch(expected);
   });
 
-  it('infers extension from the URL path when content-type is generic', async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      headers: new Map([['content-type', 'application/octet-stream']]) as any,
-      arrayBuffer: async () => new ArrayBuffer(10),
-    });
+  it('refuses content that is not an image, whatever the header says', async () => {
+    mockFetch.mockResolvedValueOnce(imageResponse(Buffer.from('#!/bin/sh\n'), 'image/png'));
+    const { result, parsed } = await download({ url: 'https://storage.googleapis.com/b/x.png', filename: 'x.png' });
+    expect(result.isError).toBe(true);
+    expect(parsed.error).toContain('not a PNG');
+    expect(readdirSync(downloads)).toEqual([]);
+  });
 
-    const mockServer = createMockServer();
-    const { registerImageTools } = await import('../src/modules/image/index.js');
-    registerImageTools(mockServer as any);
+  it('never replaces an existing file', async () => {
+    writeFileSync(join(downloads, 'logo.png'), 'original');
+    mockFetch.mockResolvedValueOnce(imageResponse(PNG));
+    const { parsed } = await download({ url: 'https://cdn.openai.com/a.png', filename: 'logo.png' });
+    expect(parsed.path).toBe(join(downloads, 'logo-1.png'));
+    expect(readFileSync(join(downloads, 'logo.png'), 'utf8')).toBe('original');
+  });
 
-    const handler = mockServer._tools.get('image_download')!.handler;
-    const result = await handler({
-      url: 'https://v3.fal.media/files/picture.webp',
-    });
-    const parsed = parseToolResponse(result);
+  it.runIf(process.platform !== 'win32')('does not write through a link', async () => {
+    const target = join(sandbox, 'profile');
+    writeFileSync(target, 'original');
+    symlinkSync(target, join(downloads, 'logo.png'));
+    mockFetch.mockResolvedValueOnce(imageResponse(PNG));
+    const { parsed } = await download({ url: 'https://cdn.openai.com/a.png', filename: 'logo.png' });
+    expect(parsed.path).toBe(join(downloads, 'logo-1.png'));
+    expect(readFileSync(target, 'utf8')).toBe('original');
+  });
 
-    expect(result.isError).toBeUndefined();
-    expect(parsed.path).toMatch(/\.webp$/);
+  it('gives a non-image name an image extension and refuses dotfiles', async () => {
+    mockFetch.mockImplementation(async () => imageResponse(PNG));
+    const script = await download({ url: 'https://cdn.openai.com/a.png', filename: 'setup.sh' });
+    expect(script.parsed.path).toBe(join(downloads, 'setup.sh.png'));
+    const dotfile = await download({ url: 'https://cdn.openai.com/a.png', filename: '.bashrc' });
+    expect(dotfile.result.isError).toBe(true);
+  });
+
+  it('stops at the size limit', async () => {
+    const { MAX_IMAGE_BYTES } = await import('../src/modules/image/files.js');
+    mockFetch.mockResolvedValueOnce(imageResponse(Buffer.concat([PNG, Buffer.alloc(MAX_IMAGE_BYTES)])));
+    const { result, parsed } = await download({ url: 'https://cdn.openai.com/a.png' });
+    expect(result.isError).toBe(true);
+    expect(parsed.error).toContain('larger than');
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a link that leaves the temp directory', async () => {
+    const dir = join(tmpdir(), 'personal-suite-images');
+    mkdirSync(dir, { recursive: true });
+    const secret = join(sandbox, 'secret.png');
+    writeFileSync(secret, PNG);
+    symlinkSync(secret, join(dir, 'link.png'));
+    const { result, parsed } = await download({ url: join(dir, 'link.png') });
+    expect(result.isError).toBe(true);
+    expect(parsed.error).toContain('not in expected temp directory');
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses a temp directory that is itself a link', async () => {
+    const dir = join(tmpdir(), 'personal-suite-images');
+    rmSync(dir, { recursive: true, force: true });
+    const elsewhere = join(sandbox, 'elsewhere');
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, 'a.png'), PNG);
+    symlinkSync(elsewhere, dir);
+    const { result, parsed } = await download({ url: join(dir, 'a.png') });
+    rmSync(dir);
+    expect(result.isError).toBe(true);
+    expect(parsed.error).toContain('not a directory owned by');
   });
 });
 
