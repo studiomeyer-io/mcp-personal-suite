@@ -2,7 +2,7 @@
 
 All notable changes to mcp-personal-suite are documented here.
 
-## [Unreleased]
+## [0.5.8] - 2026-12-31
 
 ### Security
 
