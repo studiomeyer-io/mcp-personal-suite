@@ -20,8 +20,7 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { writeFile, mkdir, stat } from 'node:fs/promises';
-import { join, basename, extname, resolve, relative, isAbsolute, sep } from 'node:path';
+import { join, basename } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { logger } from '../../lib/logger.js';
@@ -30,6 +29,7 @@ import { isPrivateHostname } from '../../lib/net-guard.js';
 import { generateOpenAI, editOpenAI } from './providers/openai.js';
 import { generateFlux } from './providers/flux.js';
 import { generateGemini } from './providers/gemini.js';
+import { readImageResponse, readTempImage, requireImage, saveImage } from './files.js';
 import type { ImageProvider, ImageGenerateResult } from './types.js';
 
 // ---- Helpers ----
@@ -116,22 +116,6 @@ function autoSelectProvider(
   throw new Error('No image provider configured');
 }
 
-// ---- Path containment helper ----
-
-/**
- * True iff `candidate` resolves to `dir` itself or a path strictly inside it.
- * Uses path.relative so traversal ("../") and sibling-prefix
- * ("dir-elsewhere") payloads are both rejected — a plain string startsWith
- * catches neither.
- */
-function isWithinDir(dir: string, candidate: string): boolean {
-  const base = resolve(dir);
-  const target = resolve(candidate);
-  if (target === base) return true;
-  const rel = relative(base, target);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) && !rel.startsWith(`..${sep}`);
-}
-
 // ---- SSRF Guard ----
 
 /**
@@ -158,21 +142,11 @@ const ALLOWED_DOWNLOAD_DOMAINS = [
  *   2. Blocking private/internal IPs
  *   3. Only allowing known CDN domains
  *
- * Local file paths (from Gemini) are allowed if they start with the temp dir.
+ * Local file paths (from Gemini) are checked by readTempImage() when they are read.
  */
 function validateDownloadUrl(rawUrl: string): { type: 'url'; url: string } | { type: 'file'; path: string } {
   // Local file path (Gemini base64 results)
   if (rawUrl.startsWith('/') || rawUrl.startsWith(tmpdir())) {
-    const tempBase = join(tmpdir(), 'personal-suite-images');
-    // Resolve the *real* path before the containment check. A naive
-    // `startsWith(tempBase)` is bypassable two ways: a traversal payload
-    // ("…/personal-suite-images/../../etc/passwd" string-prefixes tempBase
-    // but resolves to /etc/passwd) and a sibling-directory prefix
-    // ("…/personal-suite-images-elsewhere/secret"). Resolve + path.relative
-    // gives a true subtree test. (v0.5.6 path-traversal fix.)
-    if (!isWithinDir(tempBase, rawUrl)) {
-      throw new Error(`Local file path not in expected temp directory. Only files from ${tempBase} are allowed.`);
-    }
     return { type: 'file', path: rawUrl };
   }
 
@@ -239,6 +213,9 @@ function sanitizeFilename(rawName: string): string {
       'Filename must match [A-Za-z0-9._-]+. Spaces, quotes, and special chars are not allowed.',
     );
   }
+  if (cleaned.startsWith('.')) {
+    throw new Error('Filename cannot start with "."');
+  }
   if (cleaned.length > 128) {
     throw new Error('Filename too long (max 128 chars)');
   }
@@ -251,26 +228,6 @@ function getDownloadDir(): string {
   const downloads = join(homedir(), 'Downloads');
   if (existsSync(downloads)) return downloads;
   return tmpdir();
-}
-
-function inferExtension(mimeType: string, url: string): string {
-  // From MIME type
-  if (mimeType.includes('png')) return '.png';
-  if (mimeType.includes('webp')) return '.webp';
-  if (mimeType.includes('gif')) return '.gif';
-  if (mimeType.includes('jpeg') || mimeType.includes('jpg')) return '.jpg';
-
-  // From URL — guard against a non-URL value so a missing/odd content-type
-  // never turns into an "Invalid URL" crash on an otherwise successful download.
-  try {
-    const urlExt = extname(new URL(url).pathname).toLowerCase();
-    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(urlExt)) return urlExt;
-  } catch {
-    /* not a parseable URL — fall through to default */
-  }
-
-  // Default
-  return '.png';
 }
 
 // ---- Tool Registration ----
@@ -432,26 +389,13 @@ export function registerImageTools(server: McpServer): void {
 
         if (validated.type === 'file') {
           // Local file (Gemini base64 result) — copy to download dir
-          const { readFile } = await import('node:fs/promises');
-          const data = await readFile(validated.path);
-          const srcName = basename(validated.path);
-          const finalName = sanitizeFilename(filename || srcName);
-          const destPath = join(downloadDir, finalName);
-
-          await mkdir(downloadDir, { recursive: true });
-          await writeFile(destPath, data);
-
-          const fileStat = await stat(destPath);
-          const ext = extname(finalName).toLowerCase();
-          const mimeType = ext === '.png' ? 'image/png'
-            : ext === '.webp' ? 'image/webp'
-            : ext === '.gif' ? 'image/gif'
-            : 'image/jpeg';
-
+          const data = await readTempImage(validated.path);
+          const type = requireImage(data);
+          const name = sanitizeFilename(filename || basename(validated.path));
           return jsonResponse({
-            path: destPath,
-            size: fileStat.size,
-            mimeType,
+            path: await saveImage(downloadDir, name, type, data),
+            size: data.length,
+            mimeType: type.mimeType,
             source: 'local-copy',
           });
         }
@@ -471,23 +415,14 @@ export function registerImageTools(server: McpServer): void {
           );
         }
 
-        const contentType = response.headers.get('content-type') || 'image/png';
-        const buffer = Buffer.from(await response.arrayBuffer());
-
-        // Determine filename — sanitize any caller-supplied name
-        const ext = inferExtension(contentType, validated.url);
-        const finalName = filename
-          ? sanitizeFilename(filename)
-          : `image-${Date.now()}${ext}`;
-
-        const destPath = join(downloadDir, finalName);
-        await mkdir(downloadDir, { recursive: true });
-        await writeFile(destPath, buffer);
+        const data = await readImageResponse(response);
+        const type = requireImage(data);
+        const name = filename ? sanitizeFilename(filename) : `image-${Date.now()}`;
 
         return jsonResponse({
-          path: destPath,
-          size: buffer.length,
-          mimeType: contentType,
+          path: await saveImage(downloadDir, name, type, data),
+          size: data.length,
+          mimeType: type.mimeType,
           source: 'downloaded',
         });
       } catch (err) {

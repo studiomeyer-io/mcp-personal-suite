@@ -10,10 +10,10 @@
  * https://ai.google.dev/gemini-api/docs/image-generation
  */
 
-import { writeFile, mkdir } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { ensureTempImageDir } from '../files.js';
 import type { ImageGenerateResult, ImageSize } from '../types.js';
 
 // ---- Size Instructions ----
@@ -141,8 +141,7 @@ async function saveBase64Image(
     : mimeType === 'image/webp' ? 'webp'
     : 'jpg';
 
-  const dir = join(tmpdir(), 'personal-suite-images');
-  await mkdir(dir, { recursive: true });
+  const dir = await ensureTempImageDir();
 
   const filename = `gemini-${randomUUID()}.${ext}`;
   const filePath = join(dir, filename);

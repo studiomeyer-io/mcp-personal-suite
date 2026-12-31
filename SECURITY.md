@@ -69,6 +69,8 @@ The server defends against:
   `Content-Type: application/json` enforcement, non-root bind by default)
 - SSRF on image downloads (HTTPS-only, CDN domain allowlist, private-IP
   block, redirect refusal)
+- SSRF through the source image of `image_edit` (HTTPS-only, private-IP block on
+  the resolved address of the connection, same checks on every redirect)
 - Path traversal on user-supplied filenames (allowlist regex)
 - Credential leakage in error logs (secret patterns are redacted before
   stderr output)

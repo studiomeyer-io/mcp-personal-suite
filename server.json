@@ -7,12 +7,12 @@
     "url": "https://github.com/studiomeyer-io/mcp-personal-suite",
     "source": "github"
   },
-  "version": "0.5.7",
+  "version": "0.5.8",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "mcp-personal-suite",
-      "version": "0.5.7",
+      "version": "0.5.8",
       "transport": {
         "type": "stdio"
       }
